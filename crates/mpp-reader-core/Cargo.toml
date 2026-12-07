@@ -1,0 +1,20 @@
+[package]
+name = "mpp-reader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Read Microsoft Project .mpp files: tasks, resources, assignments, dependencies, calendars and custom fields"
+readme = "../../README.md"
+keywords = ["mpp", "msproject", "microsoft-project", "gantt", "parser"]
+categories = ["parser-implementations"]
+
+[features]
+default = []
+document-metadata = ["dep:encoding_rs"]
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+cfb.workspace = true
+encoding_rs = { workspace = true, optional = true }
