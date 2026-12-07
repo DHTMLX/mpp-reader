@@ -1,0 +1,22 @@
+[package]
+name = "mpp-reader-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Command-line interface for mpp-reader"
+
+[[bin]]
+name = "mpp-reader"
+path = "src/main.rs"
+
+[features]
+default = []
+document-metadata = ["mpp-reader/document-metadata"]
+
+[dependencies]
+mpp-reader = { path = "../mpp-reader-core", version = "0.1.0" }
+clap = { version = "4", features = ["derive"] }
+serde_json.workspace = true
+serde.workspace = true

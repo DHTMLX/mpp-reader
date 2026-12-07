@@ -1,0 +1,35 @@
+# https://taskfile.dev
+
+version: '3'
+
+tasks:
+  default:
+    cmds:
+      - task --list
+
+  build:
+    desc: Build the native workspace (core library + CLI)
+    cmds:
+      - cargo build
+
+  build:wasm:
+    desc: Build the browser WebAssembly package
+    cmds:
+      - wasm-pack build crates/mpp-reader-wasm --target web --out-dir pkg
+
+  test:
+    desc: Run workspace tests
+    cmds:
+      - cargo test --workspace
+
+  publish:check:
+    desc: Verify the mpp-reader crate without uploading
+    cmds:
+      - cargo publish -p mpp-reader --dry-run
+
+  publish:
+    desc: Publish the mpp-reader crate
+    deps: [test]
+    cmds:
+      - cargo publish -p mpp-reader
+

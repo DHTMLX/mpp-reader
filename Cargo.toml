@@ -1,0 +1,25 @@
+[workspace]
+members = [
+    "crates/mpp-reader-core",
+    "crates/mpp-reader-cli",
+    "crates/mpp-reader-wasm",
+]
+# Keep the default native workflow focused on the library and CLI. The browser
+# artifact has its own wasm-pack build.
+default-members = ["crates/mpp-reader-core", "crates/mpp-reader-cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-3.0-or-later"
+repository = "https://github.com/DHTMLX/mpp-reader"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+cfb = "0.10"
+encoding_rs = "0.8"
+serde-wasm-bindgen = "0.6"
+js-sys = "0.3"
