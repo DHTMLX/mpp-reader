@@ -8,7 +8,7 @@ mod formats;
 pub use datetime::{DateTime, TimeOfDay};
 pub use diagnostic::{Diagnostic, DiagnosticCode, EntityRef, Severity};
 pub use domain::*;
-pub use formats::mpp::{detect, read, read_with_options};
+pub use formats::{detect, read, read_with_options};
 
 /// The stable project identifier shared by the delivery crates.
 pub const PROJECT_NAME: &str = "mpp-reader";
@@ -59,7 +59,10 @@ pub struct Producer {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum FormatId {
+    /// The binary `.mpp` file of Project 2010 and later.
     Mpp14,
+    /// MS Project XML (MSPDI), the format of Project's "Save As XML".
+    Mspdi,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -77,7 +80,7 @@ pub enum Protection {
 #[serde(tag = "code", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ReadError {
-    #[error("input is not a Compound File Binary container")]
+    #[error("input is neither a Compound File Binary container nor an XML document")]
     NotAContainer,
     #[error("unsupported project format{identity}", identity = .identity.as_deref().map(|s| format!(": {s}")).unwrap_or_default())]
     UnsupportedFormat { identity: Option<String> },

@@ -2,6 +2,7 @@
 name = "mpp-reader-wasm"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
@@ -16,7 +17,7 @@ default = []
 document-metadata = ["mpp-reader/document-metadata"]
 
 [dependencies]
-mpp-reader = { path = "../mpp-reader-core", version = "0.1.0" }
+mpp-reader = { path = "../mpp-reader-core", version = "0.2.0" }
 wasm-bindgen = "0.2"
 serde.workspace = true
 serde-wasm-bindgen.workspace = true

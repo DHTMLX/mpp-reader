@@ -148,13 +148,6 @@ fn extended_enumerations_and_percentages_are_validated() {
         extended_unknown_value(map.get("TYPE").unwrap(), &Value::Integer(9)),
         Some("unknown enumeration value retained as a raw code")
     );
-    assert_eq!(
-        extended_unknown_value(
-            map.get("COST").unwrap(),
-            &Value::Cost(Cost { raw: f64::NAN })
-        ),
-        Some("non-finite numeric value retained by raw bit pattern")
-    );
     for name in ["ACTUAL_DURATION_UNITS", "MANUAL_DURATION_UNITS"] {
         let field = map.get(name).unwrap();
         for raw in [-1, 21, 39] {
@@ -181,13 +174,6 @@ fn base_unknown_values_emit_diagnostics() {
     let mut secondary = vec![0; map.maximum(1)];
     write_fixed(
         &map,
-        "WORK",
-        &f64::NAN.to_le_bytes(),
-        &mut primary,
-        &mut secondary,
-    );
-    write_fixed(
-        &map,
         "PERCENT_COMPLETE",
         &101i16.to_le_bytes(),
         &mut primary,
@@ -196,6 +182,13 @@ fn base_unknown_values_emit_diagnostics() {
     write_fixed(
         &map,
         "TYPE",
+        &9i16.to_le_bytes(),
+        &mut primary,
+        &mut secondary,
+    );
+    write_fixed(
+        &map,
+        "FIXED_COST_ACCRUAL",
         &9i16.to_le_bytes(),
         &mut primary,
         &mut secondary,
@@ -226,7 +219,7 @@ fn base_unknown_values_emit_diagnostics() {
         42,
     );
     let mut diagnostics = Diagnostics::default();
-    decode_task(
+    let task = decode_task(
         42,
         reader,
         &Producer {
@@ -237,7 +230,13 @@ fn base_unknown_values_emit_diagnostics() {
         &mut diagnostics,
     );
     let diagnostics = diagnostics.finish();
-    for name in ["WORK", "PERCENT_COMPLETE", "TYPE", "CONSTRAINT_TYPE"] {
+    assert_eq!(task.fixed_cost_accrual, Some(Accrual::Unknown(9)));
+    for name in [
+        "FIXED_COST_ACCRUAL",
+        "PERCENT_COMPLETE",
+        "TYPE",
+        "CONSTRAINT_TYPE",
+    ] {
         let key = map.get(name).unwrap().key();
         assert!(diagnostics.iter().any(|item| {
             item.code == DiagnosticCode::UnknownValue && item.field.as_ref() == Some(&key)

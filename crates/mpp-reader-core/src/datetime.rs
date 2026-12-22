@@ -70,7 +70,8 @@ impl TimeOfDay {
         }
     }
 
-    /// Builds a time of day from tenths of a minute since midnight, wrapping at 24 hours
+    /// Builds a time of day from tenths of a minute since midnight, wrapping at
+    /// 24 hours (§4.1).
     pub(crate) fn from_tenths(tenths: u32) -> Self {
         let seconds = (tenths * 6) % 86_400;
         Self::new(
@@ -110,7 +111,7 @@ impl Serialize for DateTime {
 }
 
 // Howard Hinnant's civil calendar algorithms, using 1970-01-01 as day zero.
-fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+pub(crate) fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
     let year = year - i32::from(month <= 2);
     let era = i64::from(year).div_euclid(400);
     let yoe = i64::from(year) - era * 400;

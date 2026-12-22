@@ -188,8 +188,10 @@ impl<'a> PropertySet<'a> {
                     .get(start..end)
                     .ok_or_else(|| format!("document property {id} is truncated"))?;
                 let mut words: Vec<u16> = raw
-                    .chunks_exact(2)
-                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| u16::from_le_bytes(*pair))
                     .collect();
                 while words.last() == Some(&0) {
                     words.pop();
@@ -204,8 +206,10 @@ impl<'a> PropertySet<'a> {
 fn decode_code_page(bytes: &[u8], code_page: u16) -> String {
     if code_page == 1200 {
         let words = bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair));
         return String::from_utf16_lossy(&words.collect::<Vec<_>>());
     }
     let label: &[u8] = match code_page {

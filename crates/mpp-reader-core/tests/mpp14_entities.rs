@@ -2,7 +2,8 @@
 //! tables.
 
 use mpp_reader::{
-    read, BaseUnit, CalendarId, Decoded, Recurrence, RelationKind, ResourceKind, TaskId, Weekday,
+    read, BaseUnit, CalendarId, Decoded, DiagnosticCode, RateUnit, Recurrence, RelationKind,
+    ResourceKind, Severity, TaskId, Unit, Weekday,
 };
 use std::path::Path;
 
@@ -344,7 +345,13 @@ fn resource_kinds_come_from_metadata_bits() {
     assert_eq!(people.display_id, Some(1));
     assert_eq!(people.initials.as_deref(), Some("P"));
     assert_eq!(people.standard_rate.unwrap().raw, 50.0);
-    assert_eq!(people.standard_rate.unwrap().unit.base, BaseUnit::Hours);
+    assert_eq!(
+        people.standard_rate.unwrap().unit,
+        RateUnit::Time(Unit {
+            base: BaseUnit::Hours,
+            elapsed: false
+        })
+    );
     assert_eq!(people.max_units.unwrap().as_percent(), 100.0);
     assert!(people.guid.is_some());
     // Availability is stored as the "not applicable" sentinel in this corpus.
@@ -354,10 +361,19 @@ fn resource_kinds_come_from_metadata_bits() {
     let material = resource("Server Hardware");
     assert_eq!(material.kind, Some(ResourceKind::Material));
     assert_eq!(material.material_label.as_deref(), Some("unit"));
-    assert_eq!(material.standard_rate.unwrap().raw, 2_500.0);
+    // Rate-unit code 8: a flat price per unit of material, not elapsed minutes.
+    assert_eq!(material.standard_rate.unwrap().amount(), 2_500.0);
+    assert_eq!(material.standard_rate.unwrap().unit, RateUnit::Flat);
     assert_eq!(material.cost.unwrap().as_major_units(), 7_500.0);
 
-    assert_eq!(resource("Travel Expenses").kind, Some(ResourceKind::Cost));
+    let travel = resource("Travel Expenses");
+    assert_eq!(travel.kind, Some(ResourceKind::Cost));
+    assert_eq!(travel.standard_rate.unwrap().unit, RateUnit::Flat);
+    // Flat rates only on material and cost resources: no rate-unit warnings.
+    assert!(!decoded
+        .diagnostics
+        .iter()
+        .any(|item| item.message.contains("rate unit")));
     assert!(decoded
         .project
         .resources
@@ -411,6 +427,65 @@ fn project_calendar_and_week_start_are_decoded() {
             );
         }
     }
+}
+
+#[test]
+fn project_16_links_keep_their_type_and_lag() {
+    // Fixture 02's schedule, saved by Project 2016: the lag int is at +14
+    // and its units at +18 (§10).
+    let decoded = decode("11_links_project16.mpp");
+    let source = decode("02_auto_basic.mpp");
+    let links = |decoded: &Decoded| -> Vec<_> {
+        let relations = decoded.project.relations.iter();
+        relations
+            .map(|item| {
+                (
+                    item.id,
+                    item.from,
+                    item.to,
+                    item.kind,
+                    item.lag.raw,
+                    item.lag.unit,
+                )
+            })
+            .collect()
+    };
+    assert_eq!(links(&decoded), links(&source));
+    assert_eq!(decoded.project.relations.len(), 15);
+    assert!(decoded
+        .project
+        .relations
+        .iter()
+        .any(|item| item.lag.raw == -4_800));
+    assert_eq!(warnings(&decoded), Vec::<String>::new());
+}
+
+#[test]
+fn project_16_collapsed_summary_and_project_calendar() {
+    // Saved by Project 2016 from a new project: "Closed phase" (1) shows
+    // collapsed in Project and "Open phase" (4) expanded. The collapsed
+    // flag is not where a Project 2010 field map puts it (§8.3).
+    let decoded = decode("12_collapsed_project16.mpp");
+    let task = |id: i32| decoded.project.task(TaskId(id)).unwrap();
+    assert_eq!((task(1).summary, task(1).open), (Some(true), None));
+    assert_eq!((task(4).summary, task(4).open), (Some(true), Some(true)));
+
+    // A new file stores zeros, not -1, for the base calendar's base and
+    // resource (§7); it is still the project calendar, owned by no resource.
+    let standard = &decoded.project.calendars[0];
+    assert_eq!(standard.name.as_deref(), Some("Standard"));
+    assert_eq!((standard.base, standard.resource), (None, None));
+    assert_eq!(decoded.project.properties.calendar, Some(standard.id));
+    assert_eq!(warnings(&decoded), Vec::<String>::new());
+}
+
+/// Messages of the diagnostics above `Info`, without unmapped-field reports.
+fn warnings(decoded: &Decoded) -> Vec<String> {
+    let diagnostics = decoded.diagnostics.iter();
+    diagnostics
+        .filter(|item| item.severity != Severity::Info && item.code != DiagnosticCode::UnknownField)
+        .map(|item| item.message.clone())
+        .collect()
 }
 
 fn decode(file: &str) -> Decoded {

@@ -149,6 +149,12 @@ pub struct Task {
     pub work: Option<Work>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost: Option<Cost>,
+    /// The task's own cost, entered on the task and not on a resource;
+    /// `cost` includes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fixed_cost: Option<Cost>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fixed_cost_accrual: Option<Accrual>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub percent_complete: Option<Percentage>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -197,6 +203,8 @@ impl Task {
             deadline: None,
             work: None,
             cost: None,
+            fixed_cost: None,
+            fixed_cost_accrual: None,
             percent_complete: None,
             percent_work_complete: None,
             task_type: None,
@@ -228,7 +236,8 @@ pub struct Assignment {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guid: Option<Guid>,
     /// Work resources: percent of full time (`as_percent`). Material
-    /// resources: the quantity, scaled like a percentage (`as_fraction`).
+    /// resources: the quantity, scaled like a percentage (`as_fraction`);
+    /// with a `rate_scale`, the quantity per hour whatever the scale.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub units: Option<Units>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -256,6 +265,15 @@ pub struct Assignment {
     /// starts working.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delay: Option<Duration>,
+    /// The resource's rate table this assignment is priced by; absent, it is
+    /// table A. A table B–E the resource does not store has a rate of 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_table: Option<CostRateTableId>,
+    /// Set for a material used per time: the unit its rate is displayed in.
+    /// `units` stays per hour whatever it is. A file can store a scale on an
+    /// assignment of another kind of resource; it means nothing there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_scale: Option<Unit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notes: Option<Notes>,
     pub extended: Extended,
@@ -280,6 +298,8 @@ impl Assignment {
             remaining_cost: None,
             leveling_delay: None,
             delay: None,
+            rate_table: None,
+            rate_scale: None,
             notes: None,
             extended: Extended::default(),
         }
@@ -348,6 +368,11 @@ pub struct Resource {
     pub overtime_rate: Option<Rate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost_per_use: Option<Cost>,
+    /// The rate tables the file stores, A first; empty when it stores none.
+    /// Without a table A its prices are `standard_rate`, `overtime_rate` and
+    /// `cost_per_use`; with one, those can be out of date.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rate_tables: Vec<CostRateTable>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accrue_at: Option<Accrual>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -392,6 +417,7 @@ impl Resource {
             standard_rate: None,
             overtime_rate: None,
             cost_per_use: None,
+            rate_tables: Vec::new(),
             accrue_at: None,
             available_from: None,
             available_to: None,
@@ -427,12 +453,49 @@ pub enum Accrual {
     Unknown(i64),
 }
 
+/// A resource's prices over time.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CostRateTable {
+    pub id: CostRateTableId,
+    /// In the order the file stores them, which is date order in files
+    /// Project writes. Never empty.
+    pub rates: Vec<CostRate>,
+}
+
+/// One row of a cost-rate table.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct CostRate {
+    /// In force from this moment until the next row; absent on a first row
+    /// with no start of its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<DateTime>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub standard_rate: Option<Rate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overtime_rate: Option<Rate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_per_use: Option<Cost>,
+}
+
+/// One of a resource's five cost-rate tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CostRateTableId {
+    A,
+    B,
+    C,
+    D,
+    E,
+    Unknown(i64),
+}
+
 /// A working-time calendar.
 ///
 /// `week` always holds seven days, Sunday first. Day inheritance is resolved:
 /// `periods` and `working` describe the effective day, and `inherited` records
-/// that the source deferred to the base calendar or to the built-in default
-/// week rather than storing the day itself.
+/// that the source deferred to the base calendar or, for a base calendar, to
+/// the project default week rather than storing the day itself.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Calendar {
     pub id: CalendarId,
@@ -463,7 +526,7 @@ impl Calendar {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CalendarDay {
     pub weekday: Weekday,
-    /// The source stored "use the base calendar or the built-in default".
+    /// The source stored "use the base calendar or the project default week".
     pub inherited: bool,
     pub working: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -791,13 +854,37 @@ impl Serialize for Units {
         serialize_float(serializer, self.raw, Some(("percent", self.as_percent())))
     }
 }
+/// The unit a rate is quoted in.
+///
+/// `Time` is the unit Project displays a time-based rate in; the stored
+/// amount stays per hour whatever it is. `Flat` has no time component: a
+/// material resource's price per unit of material. Project stores the same
+/// code for a cost resource, which has no rate of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RateUnit {
+    Time(Unit),
+    Flat,
+}
+impl Serialize for RateUnit {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Time(unit) => unit.serialize(serializer),
+            Self::Flat => serializer.serialize_str("flat"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rate {
     pub raw: f64,
-    pub unit: Unit,
+    pub unit: RateUnit,
 }
 impl Rate {
-    pub fn as_major_units_per_hour(&self) -> f64 {
+    /// The stored amount in major currency units: per hour for a
+    /// `RateUnit::Time` rate (Project converts it only for display), per unit
+    /// of material for a `RateUnit::Flat` rate.
+    pub fn amount(&self) -> f64 {
         self.raw
     }
     pub fn is_finite(&self) -> bool {
@@ -983,7 +1070,16 @@ impl Serialize for Extended {
 #[non_exhaustive]
 pub enum FieldKey {
     Shared(CustomSlot),
-    Native { format: FormatId, id: u32 },
+    Native {
+        format: FormatId,
+        id: u32,
+    },
+    /// A source element with no base property, keyed by its element name
+    /// (MSPDI). Serialized as `"<format>:<name>"`.
+    Element {
+        format: FormatId,
+        name: String,
+    },
 }
 impl Serialize for FieldKey {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -994,11 +1090,18 @@ impl fmt::Display for FieldKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Shared(slot) => write!(f, "{}{}", slot.kind, slot.index),
-            Self::Native {
-                format: FormatId::Mpp14,
-                id,
-            } => write!(f, "mpp14:0x{id:08X}"),
+            Self::Native { format, id } => write!(f, "{}:0x{id:08X}", format_prefix(*format)),
+            Self::Element { format, name } => write!(f, "{}:{name}", format_prefix(*format)),
         }
+    }
+}
+
+/// The format spelling used in serialized keys; it matches `FormatId`'s
+/// serde name.
+fn format_prefix(format: FormatId) -> &'static str {
+    match format {
+        FormatId::Mpp14 => "mpp14",
+        FormatId::Mspdi => "mspdi",
     }
 }
 
@@ -1049,6 +1152,29 @@ mod serialization_tests {
             index: 3,
         });
         assert_eq!(key.to_string(), "outline_code3");
+    }
+
+    #[test]
+    fn native_and_element_keys_carry_their_format() {
+        let native = FieldKey::Native {
+            format: FormatId::Mpp14,
+            id: 0x0B40_00A4,
+        };
+        assert_eq!(native.to_string(), "mpp14:0x0B4000A4");
+        let native = FieldKey::Native {
+            format: FormatId::Mspdi,
+            id: 0x0B40_0033,
+        };
+        assert_eq!(native.to_string(), "mspdi:0x0B400033");
+        let element = FieldKey::Element {
+            format: FormatId::Mspdi,
+            name: "FreeSlack".into(),
+        };
+        assert_eq!(element.to_string(), "mspdi:FreeSlack");
+        assert_eq!(
+            serde_json::to_string(&element).unwrap(),
+            "\"mspdi:FreeSlack\""
+        );
     }
 
     #[test]

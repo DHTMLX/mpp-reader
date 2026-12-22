@@ -1,4 +1,4 @@
-//! Calendars
+//! Calendars (§7).
 //!
 //! `TBkndCal` pairs a 12-byte identity tuple in `FixedData` with two variable
 //! payloads: type 1 is the calendar name and type 8 is the calendar definition —
@@ -8,12 +8,15 @@
 //! consumer cannot apply the §7.1 fallback itself, and every fixture's
 //! `Standard` calendar stores all seven days as "inherit", so an unresolved
 //! week would carry no working time at all. The stored flag is kept in
-//! `CalendarDay::inherited` so the resolution stays visible.
+//! `CalendarDay::inherited` so the resolution stays visible. The root of every
+//! chain is the project's default week (project property 37753736)
 
 #[cfg(test)]
 mod tests;
 
 use super::container::Container;
+use super::generated::property_key;
+use super::props::Props;
 use super::scalars;
 use super::table::{fixed_record, FixedMeta, VarMeta};
 use crate::diagnostic::Diagnostics;
@@ -21,7 +24,12 @@ use crate::domain::{
     BaseUnit, Calendar, CalendarDay, CalendarException, CalendarId, Duration, Extended, Recurrence,
     ResourceId, Unit, Weekday, WorkPeriod, WorkWeek,
 };
-use crate::{Diagnostic, DiagnosticCode, EntityRef, Producer, ReadError, Severity, TimeOfDay};
+use crate::{
+    Diagnostic, DiagnosticCode, EntityRef, FieldKey, FormatId, Producer, ReadError, Severity,
+    TimeOfDay,
+};
+
+use std::collections::HashMap;
 
 const STORAGE: &str = "   114/TBkndCal";
 const META_ROW_WIDTH: usize = 10;
@@ -42,12 +50,16 @@ const EXCEPTION_RECORD_WIDTH: usize = 92;
 const EXCEPTION_PERIOD_STARTS: usize = 20;
 const EXCEPTION_PERIOD_DURATIONS: usize = 32;
 
-/// The built-in week a base calendar falls back to (§7.1): Monday through
-/// Friday working 08:00–12:00 and 13:00–17:00, in tenths of a minute.
+const PROPS_STREAM: &str = "   114/Props";
+
+/// The built-in week used when the project default week (§7.1) is absent or
+/// unusable: Monday through Friday working 08:00–12:00 and 13:00–17:00, in
+/// tenths of a minute.
 const DEFAULT_PERIODS: [(u32, i64); 2] = [(4_800, 2_400), (7_800, 2_400)];
 
 pub(crate) fn read_calendars(
     container: &mut impl Container,
+    project_props: &Props,
     producer: &Producer,
     xor_mask: u8,
     diagnostics: &mut Diagnostics,
@@ -140,7 +152,9 @@ pub(crate) fn read_calendars(
                 .map(scalars::utf16)
                 .filter(|name| !name.is_empty()),
             base: (base > 0 && base != id).then_some(CalendarId(base)),
-            resource: (resource >= 0).then_some(ResourceId(resource)),
+            // A resource calendar always has a base. A new Project 2013+
+            // file stores zero, not -1, in both columns of a base calendar.
+            resource: (resource >= 0 && base > 0).then_some(ResourceId(resource)),
             guid,
             week: stored_week(payload(DEFINITION_KEY).unwrap_or_default()),
             exceptions: Vec::new(),
@@ -178,7 +192,8 @@ pub(crate) fn read_calendars(
         calendars.push(calendar);
     }
 
-    resolve_inheritance(&mut calendars);
+    let root = project_default_week(project_props, diagnostics);
+    resolve_inheritance(&mut calendars, &root);
     Ok(calendars)
 }
 
@@ -471,12 +486,65 @@ fn work_weeks(
     }
 }
 
+/// Reads the project default week, the root of every calendar's inheritance
+/// chain (§7.1): project property 37753736 holds seven day records in the
+/// calendar layout. An absent property means the built-in week. A property
+/// shorter than seven records, or one with touching or overlapping periods,
+/// is replaced by the built-in week; a day stored as default takes the
+/// built-in day. Each of those is reported.
+fn project_default_week(props: &Props, diagnostics: &mut Diagnostics) -> Vec<CalendarDay> {
+    let key = property_key("DEFAULT_CALENDAR_HOURS").expect("generated project property key");
+    let Some(bytes) = props.get(key) else {
+        return builtin_week();
+    };
+    let warn = |diagnostics: &mut Diagnostics, code, message: &str| {
+        diagnostics.push(Diagnostic {
+            severity: Severity::Warning,
+            code,
+            stream: Some(PROPS_STREAM.into()),
+            offset: props.offset(key).map(|offset| offset as u64),
+            entity: Some(EntityRef::Project),
+            field: Some(FieldKey::Native {
+                format: FormatId::Mpp14,
+                id: key,
+            }),
+            occurrences: 1,
+            message: message.into(),
+        });
+    };
+    if bytes.len() < WEEK_WIDTH {
+        warn(
+            diagnostics,
+            DiagnosticCode::RecordTruncated,
+            "project default week is shorter than seven day records; the built-in default week is used",
+        );
+        return builtin_week();
+    }
+    let mut week = stored_week(bytes);
+    if discard_invalid_week(&mut week) {
+        warn(
+            diagnostics,
+            DiagnosticCode::RecordSkipped,
+            "project default week has a day whose working times touch or overlap; the built-in default week is used",
+        );
+        return builtin_week();
+    }
+    if week.iter().any(|day| day.inherited) {
+        warn(
+            diagnostics,
+            DiagnosticCode::UnknownValue,
+            "project default week stores a day as default; the built-in day is used for it",
+        );
+        apply(&mut week, &builtin_week());
+    }
+    week
+}
+
 /// Replaces every inherited day with the day it resolves to: the base
-/// calendar's day, or the built-in default week at the root of the chain.
-fn resolve_inheritance(calendars: &mut [Calendar]) {
-    let resolved: Vec<Vec<CalendarDay>> = (0..calendars.len())
-        .map(|index| resolve_week(calendars, index, calendars.len()))
-        .collect();
+/// calendar's day, or the `root` week (the project default week) at the top
+/// of the chain.
+pub(crate) fn resolve_inheritance(calendars: &mut [Calendar], root: &[CalendarDay]) {
+    let resolved = resolved_weeks(calendars, root);
     for (calendar, week) in calendars.iter_mut().zip(resolved) {
         // A work week inherits from its own calendar's resolved week.
         let inherited = week.clone();
@@ -487,16 +555,105 @@ fn resolve_inheritance(calendars: &mut [Calendar]) {
     }
 }
 
-fn resolve_week(calendars: &[Calendar], index: usize, depth: usize) -> Vec<CalendarDay> {
-    let calendar = &calendars[index];
-    let mut week = calendar.week.clone();
-    let source = depth.checked_sub(1).and_then(|depth| {
-        let base = calendar.base?;
-        let position = calendars.iter().position(|item| item.id == base)?;
-        (position != index).then(|| resolve_week(calendars, position, depth))
-    });
-    apply(&mut week, &source.unwrap_or_else(default_week));
-    week
+/// The resolved week of every calendar. An inherited day takes the first day
+/// along the `base` chain that a calendar defines, or the `root` day when the
+/// chain ends, names an absent calendar or the calendar itself, or comes back
+/// to a calendar already on it (a cycle). Every calendar is resolved once and
+/// without recursion, so the cost is linear in the number of calendars
+/// however long the chains are: MSPDI input makes long chains cheap to write.
+fn resolved_weeks(calendars: &[Calendar], root: &[CalendarDay]) -> Vec<Vec<CalendarDay>> {
+    let mut index: HashMap<CalendarId, usize> = HashMap::with_capacity(calendars.len());
+    for (position, calendar) in calendars.iter().enumerate() {
+        index.entry(calendar.id).or_insert(position);
+    }
+    let base_of = |position: usize| {
+        calendars[position]
+            .base
+            .and_then(|base| index.get(&base).copied())
+            .filter(|base| *base != position)
+    };
+    let mut resolved: Vec<Option<Vec<CalendarDay>>> = vec![None; calendars.len()];
+    let mut on_path = vec![false; calendars.len()];
+    for start in 0..calendars.len() {
+        if resolved[start].is_some() {
+            continue;
+        }
+        // Walk up to a resolved calendar, the top of the chain, or a cycle.
+        let mut path = vec![start];
+        on_path[start] = true;
+        let cycle = loop {
+            let current = path[path.len() - 1];
+            match base_of(current) {
+                Some(next) if on_path[next] => {
+                    break path.iter().position(|position| *position == next);
+                }
+                Some(next) if resolved[next].is_none() => {
+                    on_path[next] = true;
+                    path.push(next);
+                }
+                _ => break None,
+            }
+        };
+        let tail = cycle.unwrap_or(path.len());
+        if tail < path.len() {
+            resolve_cycle(calendars, &path[tail..], root, &mut resolved);
+        }
+        for &position in path[..tail].iter().rev() {
+            let mut week = calendars[position].week.clone();
+            let source = base_of(position)
+                .and_then(|base| resolved[base].as_deref())
+                .unwrap_or(root);
+            apply(&mut week, source);
+            resolved[position] = Some(week);
+        }
+        for &position in &path {
+            on_path[position] = false;
+        }
+    }
+    resolved
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect()
+}
+
+/// Resolves the calendars of a cycle, given in chain order (each one's base
+/// is the next, the last one's base is the first). A member's inherited day
+/// is the first defined day after it around the cycle, else the root day.
+fn resolve_cycle(
+    calendars: &[Calendar],
+    members: &[usize],
+    root: &[CalendarDay],
+    resolved: &mut [Option<Vec<CalendarDay>>],
+) {
+    let count = members.len();
+    let mut sources: Vec<Vec<CalendarDay>> = vec![Vec::new(); count];
+    for weekday in Weekday::WEEK {
+        let defined = |member: usize| {
+            calendars[members[member]]
+                .week
+                .iter()
+                .find(|day| day.weekday == weekday && !day.inherited)
+        };
+        // Scanning the cycle twice, backwards, leaves in `next` the nearest
+        // defined day after each member.
+        let mut next = None;
+        for step in (0..2 * count).rev() {
+            let member = step % count;
+            if step < count {
+                if let Some(day) = next.or_else(|| root.iter().find(|day| day.weekday == weekday)) {
+                    sources[member].push(day.clone());
+                }
+            }
+            if let Some(day) = defined(member) {
+                next = Some(day);
+            }
+        }
+    }
+    for (member, source) in members.iter().zip(sources) {
+        let mut week = calendars[*member].week.clone();
+        apply(&mut week, &source);
+        resolved[*member] = Some(week);
+    }
 }
 
 fn apply(week: &mut [CalendarDay], source: &[CalendarDay]) {
@@ -508,7 +665,7 @@ fn apply(week: &mut [CalendarDay], source: &[CalendarDay]) {
     }
 }
 
-fn default_week() -> Vec<CalendarDay> {
+pub(crate) fn builtin_week() -> Vec<CalendarDay> {
     Weekday::WEEK
         .iter()
         .map(|&weekday| {

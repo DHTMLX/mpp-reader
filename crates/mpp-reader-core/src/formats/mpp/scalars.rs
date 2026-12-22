@@ -1,4 +1,4 @@
-use crate::domain::{BaseUnit, Duration, Guid, Unit};
+use crate::domain::{Accrual, BaseUnit, CostRateTableId, Duration, Guid, RateUnit, Unit};
 use crate::DateTime;
 
 pub(crate) fn i16(bytes: &[u8]) -> Option<i16> {
@@ -10,7 +10,15 @@ pub(crate) fn u16(bytes: &[u8]) -> Option<u16> {
 pub(crate) fn i32(bytes: &[u8]) -> Option<i32> {
     Some(i32::from_le_bytes(bytes.get(..4)?.try_into().ok()?))
 }
+/// A finite number. NaN and infinities are damage and give `None`;
+/// [`is_non_finite`] tells them from a missing value.
 pub(crate) fn f64(bytes: &[u8]) -> Option<f64> {
+    stored_f64(bytes).filter(|value| value.is_finite())
+}
+pub(crate) fn is_non_finite(bytes: &[u8]) -> bool {
+    stored_f64(bytes).is_some_and(|value| !value.is_finite())
+}
+fn stored_f64(bytes: &[u8]) -> Option<f64> {
     Some(f64::from_le_bytes(bytes.get(..8)?.try_into().ok()?))
 }
 
@@ -42,15 +50,16 @@ pub(crate) fn time_of_day(bytes: &[u8]) -> Option<(u8, u8, u8)> {
     ))
 }
 
-#[allow(dead_code)]
 pub(crate) fn absolute_timestamp(bytes: &[u8]) -> Option<DateTime> {
     Some(DateTime::from_absolute_tenths(i32(bytes)?))
 }
 
 pub(crate) fn utf16(bytes: &[u8]) -> String {
     let words = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
         .take_while(|word| *word != 0);
     String::from_utf16_lossy(&words.collect::<Vec<_>>())
 }
@@ -67,7 +76,7 @@ pub(crate) fn guid(bytes: &[u8]) -> Option<Guid> {
     Some(Guid(value))
 }
 
-/// Decodes a duration, honouring the `-1` absent sentinel
+/// Decodes a duration, honouring the `-1` absent sentinel (§4.2).
 pub(crate) fn duration(raw: i64, code: i16) -> Option<Duration> {
     if raw == -1 {
         return None;
@@ -103,7 +112,6 @@ pub(crate) fn duration_value(raw: i64, code: i16) -> Duration {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn general_unit(code: i16) -> Unit {
     let (base, elapsed) = match code as u16 {
         1 => (BaseUnit::Minutes, false),
@@ -123,6 +131,63 @@ pub(crate) fn general_unit(code: i16) -> Unit {
         raw => (BaseUnit::Unknown(i64::from(raw)), false),
     };
     Unit { base, elapsed }
+}
+
+/// Rate-unit fields (§4.4): the general enumeration for codes 1–7 and
+/// `0xFFFF`, and code 8 for a flat rate with no time unit. Project offers no
+/// elapsed unit for a rate, so codes 9–14 are kept as unknown, like any other
+/// code.
+pub(crate) fn rate_unit(code: i16) -> RateUnit {
+    match code as u16 {
+        8 => RateUnit::Flat,
+        1..=7 | u16::MAX => RateUnit::Time(general_unit(code)),
+        raw => RateUnit::Time(Unit {
+            base: BaseUnit::Unknown(i64::from(raw)),
+            elapsed: false,
+        }),
+    }
+}
+
+/// When a cost is charged (`ACCRUE` fields, MSPDI `AccrueAt` and
+/// `FixedCostAccrual`).
+pub(crate) fn accrual(code: i64) -> Accrual {
+    match code {
+        1 => Accrual::Start,
+        2 => Accrual::End,
+        3 => Accrual::Prorated,
+        raw => Accrual::Unknown(raw),
+    }
+}
+
+/// The rate table of an assignment or of an MSPDI `Rate` row.
+pub(crate) fn rate_table_id(code: i64) -> CostRateTableId {
+    match code {
+        0 => CostRateTableId::A,
+        1 => CostRateTableId::B,
+        2 => CostRateTableId::C,
+        3 => CostRateTableId::D,
+        4 => CostRateTableId::E,
+        raw => CostRateTableId::Unknown(raw),
+    }
+}
+
+/// What an assignment's rate scale code (`VARIABLE_RATE_UNITS`, MSPDI
+/// `RateScale`) says. The codes are those of [`general_unit`]; only its time
+/// units are a scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RateScale {
+    /// Code 0: a fixed quantity, or no material.
+    Fixed,
+    Per(Unit),
+    Unknown,
+}
+
+pub(crate) fn rate_scale(code: i64) -> RateScale {
+    match code {
+        0 => RateScale::Fixed,
+        1..=5 | 7 => RateScale::Per(general_unit(code as i16)),
+        _ => RateScale::Unknown,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +240,20 @@ mod tests {
                 base: BaseUnit::Years,
                 elapsed: true
             }
+        );
+        let hours = Unit {
+            base: BaseUnit::Hours,
+            elapsed: false,
+        };
+        assert_eq!(rate_unit(2), RateUnit::Time(hours));
+        assert_eq!(rate_unit(-1), RateUnit::Time(hours));
+        assert_eq!(rate_unit(8), RateUnit::Flat);
+        assert_eq!(
+            rate_unit(9),
+            RateUnit::Time(Unit {
+                base: BaseUnit::Unknown(9),
+                elapsed: false
+            })
         );
         assert_eq!(
             color(&[1, 2, 3, 0]),

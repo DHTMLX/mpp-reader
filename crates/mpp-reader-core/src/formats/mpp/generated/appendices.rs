@@ -98,7 +98,7 @@ pub(crate) static PROPERTY_KEYS: &[PropertyKey] = &[
     PropertyKey { name: "CATEGORY", key: 37748809 },
 ];
 
-// Applies to runtime field maps only which have no
+// Applies to runtime field maps only (§5.6), which have no
 // substitution hook yet; the fallback maps keep their own keys. Used
 // only to name an unaddressed variable key in a diagnostic.
 pub(crate) static VARIABLE_SUBSTITUTIONS: &[VariableSubstitution] = &[

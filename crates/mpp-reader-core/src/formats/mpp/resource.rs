@@ -1,4 +1,4 @@
-//! Resources
+//! Resources (§9).
 //!
 //! Resources reuse the task reader's field-map machinery. What is specific to
 //! them is the row-liveness rule, the metadata-driven work/material/cost
@@ -7,14 +7,16 @@
 
 use super::container::Container;
 use super::entity::Entity;
-use super::fieldmap::FieldMap;
-use super::fields::{FieldReader, RowBytes, VariableBytes};
+use super::fieldmap::{FieldMap, Storage};
+use super::fields::{FieldReader, RowBytes, VariableBytes, NON_FINITE};
 use super::props::Props;
+use super::rate_table;
 use super::scalars;
 use super::table::{fixed_record, FixedMeta, VarMeta};
 use crate::diagnostic::Diagnostics;
 use crate::domain::{
-    Accrual, Calendar, CustomKind, CustomSlot, FieldKey, Notes, Resource, ResourceId, ResourceKind,
+    Accrual, BaseUnit, Calendar, CostRateTable, CustomKind, CustomSlot, FieldKey, Notes, Rate,
+    RateUnit, Resource, ResourceId, ResourceKind, Unit,
 };
 use crate::{Diagnostic, DiagnosticCode, EntityRef, Producer, ReadError, ReadOptions, Severity};
 
@@ -41,6 +43,11 @@ const BASE_FIELDS: &[&str] = &[
     "STANDARD_RATE",
     "OVERTIME_RATE",
     "COST_PER_USE",
+    "COST_RATE_A",
+    "COST_RATE_B",
+    "COST_RATE_C",
+    "COST_RATE_D",
+    "COST_RATE_E",
     "ACCRUE_AT",
     "AVAILABLE_FROM",
     "AVAILABLE_TO",
@@ -151,14 +158,6 @@ pub(crate) fn read_resources(
     }
 
     let version = producer.version.unwrap_or(14);
-    if version > 14 {
-        diagnostics.simple(
-            Severity::Warning,
-            DiagnosticCode::UnverifiedLayout,
-            Some(stream("FixedMeta")),
-            "resource type metadata layout for this producer version has no fixture coverage",
-        );
-    }
 
     let primary_max = field_map.maximum(0).max(MIN_IDENTITY_WIDTH);
     let secondary_max = field_map.maximum(1).max(MIN_SECONDARY_RECORD_WIDTH);
@@ -177,11 +176,11 @@ pub(crate) fn read_resources(
         if primary.len() < MIN_IDENTITY_WIDTH {
             continue;
         }
-        let id = scalars::i32(primary).unwrap();
         // The leading rows carry synthetic negative identities and no data.
-        if id < 0 {
+        if scalars::i32(primary).unwrap() < 0 {
             continue;
         }
+        let id = unique_id(&field_map, primary);
         if row.first().is_some_and(|flags| flags & 0x02 != 0) && !var_meta.contains_owner(id) {
             skipped(
                 meta.offset(index),
@@ -224,6 +223,7 @@ pub(crate) fn read_resources(
             continue;
         }
         reader.report_invalid_fields(diagnostics);
+        reader.report_non_finite(diagnostics);
         resources.push(decode_resource(
             id,
             name,
@@ -273,15 +273,20 @@ fn decode_resource(
     resource.peak_units = reader.units("PEAK");
     resource.standard_rate = reader.rate("STANDARD_RATE");
     resource.overtime_rate = reader.rate("OVERTIME_RATE");
+    for (units_field, rate) in [
+        ("STANDARD_RATE_UNITS", resource.standard_rate),
+        ("OVERTIME_RATE_UNITS", resource.overtime_rate),
+    ] {
+        if let Some(message) = rate.and_then(|rate| rate_unit_issue(rate, resource.kind)) {
+            unknown_value(&reader, id, units_field, message, diagnostics);
+        }
+    }
     resource.cost_per_use = reader.cost("COST_PER_USE");
-    let accrue_raw = reader.short("ACCRUE_AT");
-    resource.accrue_at = accrue_raw.map(|raw| match raw {
-        1 => Accrual::Start,
-        2 => Accrual::End,
-        3 => Accrual::Prorated,
-        value => Accrual::Unknown(i64::from(value)),
-    });
-    if accrue_raw.is_some_and(|value| !(1..=3).contains(&value)) {
+    let damaged_tables = read_rate_tables(&mut resource, &reader, diagnostics);
+    resource.accrue_at = reader
+        .short("ACCRUE_AT")
+        .map(|raw| scalars::accrual(i64::from(raw)));
+    if matches!(resource.accrue_at, Some(Accrual::Unknown(_))) {
         unknown_value(
             &reader,
             id,
@@ -303,31 +308,9 @@ fn decode_resource(
         raw: raw.to_vec(),
         text: None,
     });
-    for (name, finite) in [
-        ("WORK", resource.work.map(|value| value.is_finite())),
-        ("COST", resource.cost.map(|value| value.is_finite())),
-        (
-            "MAX_UNITS",
-            resource.max_units.map(|value| value.is_finite()),
-        ),
-        (
-            "STANDARD_RATE",
-            resource.standard_rate.map(|value| value.is_finite()),
-        ),
-    ] {
-        if finite == Some(false) {
-            unknown_value(
-                &reader,
-                id,
-                name,
-                "non-finite numeric value retained by raw bit pattern",
-                diagnostics,
-            );
-        }
-    }
-
     for field in reader.fields() {
-        if BASE_FIELDS.contains(&field.name.as_str()) {
+        let name = field.name.as_str();
+        if BASE_FIELDS.contains(&name) && !damaged_tables.contains(&name) {
             continue;
         }
         let key = field.key();
@@ -351,6 +334,84 @@ fn decode_resource(
         resource.extended.insert(key, value);
     }
     resource
+}
+
+/// Reads the stored rate tables and returns the fields of those that could not
+/// be read, whose bytes stay in `extended`.
+fn read_rate_tables(
+    resource: &mut Resource,
+    reader: &FieldReader<'_>,
+    diagnostics: &mut Diagnostics,
+) -> Vec<&'static str> {
+    let id = resource.id.0;
+    let mut damaged = Vec::new();
+    for (name, table) in rate_table::FIELDS {
+        let Some(payload) = reader.bytes(name) else {
+            continue;
+        };
+        let Some(rates) = rate_table::rates(payload) else {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Warning,
+                code: DiagnosticCode::CountMismatch,
+                stream: Some(STORAGE.into()),
+                offset: None,
+                entity: Some(EntityRef::Resource(resource.id)),
+                field: reader.field_key(name),
+                occurrences: 1,
+                message: "cost rate table declares no rows or more than it stores; \
+                          the table is not decoded"
+                    .into(),
+            });
+            damaged.push(name);
+            continue;
+        };
+        for row in &rates {
+            for rate in [row.standard_rate, row.overtime_rate].into_iter().flatten() {
+                if let Some(message) = rate_unit_issue(rate, resource.kind) {
+                    unknown_value(reader, id, name, message, diagnostics);
+                }
+            }
+            if row.standard_rate.is_none()
+                || row.overtime_rate.is_none()
+                || row.cost_per_use.is_none()
+            {
+                unknown_value(reader, id, name, NON_FINITE, diagnostics);
+            }
+        }
+        resource
+            .rate_tables
+            .push(CostRateTable { id: table, rates });
+    }
+    damaged
+}
+
+/// What is wrong with a rate's unit, if anything.
+fn rate_unit_issue(rate: Rate, kind: Option<ResourceKind>) -> Option<&'static str> {
+    match rate.unit {
+        RateUnit::Time(Unit {
+            base: BaseUnit::Unknown(_),
+            ..
+        }) => Some("unknown rate unit retained as a raw code"),
+        // Project stores code 8 only for material and cost resources.
+        RateUnit::Flat if kind == Some(ResourceKind::Work) => {
+            Some("work resource stores a flat rate unit")
+        }
+        _ => None,
+    }
+}
+
+/// The unique ID, read where the field map places it. Project 2010 stores
+/// it first in the record and the display ID second; Project 2013+ stores
+/// the two the other way round, and its field map says so. Microsoft Project
+/// reads a 2013+ record that way: of two files differing only in this order,
+/// it resolved names, calendars and assignments on the one following the map.
+/// Falls back to the record's leading int when the map does not place it.
+fn unique_id(field_map: &FieldMap, primary: &[u8]) -> i32 {
+    let mapped = match field_map.get("UNIQUE_ID").map(|field| field.storage) {
+        Some(Storage::Fixed { block: 0, offset }) => primary.get(offset..).and_then(scalars::i32),
+        _ => None,
+    };
+    mapped.unwrap_or_else(|| scalars::i32(primary).unwrap())
 }
 
 /// Resource type comes from metadata bits rather than a mapped scalar (§9).
@@ -427,7 +488,10 @@ fn malformed(stream: &str, message: String) -> ReadError {
 
 #[cfg(test)]
 mod tests {
+    use super::super::rate_table::tests::payload;
+    use super::super::test_support::single_record;
     use super::*;
+    use crate::domain::{CostRateTableId, Value};
 
     #[test]
     fn the_work_test_moves_between_producer_generations() {
@@ -449,5 +513,82 @@ mod tests {
         assert_eq!(kind(&primary, Some(&secondary), 14), ResourceKind::Cost);
         // The same bit is read for both generations.
         assert_eq!(kind(&primary, Some(&secondary), 15), ResourceKind::Cost);
+    }
+
+    /// Decodes a work resource with one payload in the fallback key of table A
+    /// and one in that of table B.
+    fn with_tables(a: &[u8], b: &[u8]) -> (Resource, Vec<Diagnostic>) {
+        let map = FieldMap::for_entity(&Props::default(), Entity::Resource);
+        let mut record = vec![0; map.maximum(0)];
+        record[..4].copy_from_slice(&1i32.to_le_bytes());
+        let mut row = [0; PRIMARY_META_ROW_WIDTH];
+        row[9] = 0x02;
+        let mut diagnostics = Diagnostics::default();
+        let mut resources = read_resources(
+            &mut single_record(STORAGE, &[&row], &record, 1, &[(61, a), (62, b)]),
+            &Props::default(),
+            &[],
+            &Producer {
+                application: "Microsoft.Project 14.0".into(),
+                version: Some(14),
+            },
+            0,
+            &ReadOptions::default(),
+            &mut diagnostics,
+        )
+        .unwrap();
+        (resources.remove(0), diagnostics.finish())
+    }
+
+    fn table_key(id: u32) -> FieldKey {
+        FieldKey::Native {
+            format: crate::FormatId::Mpp14,
+            id,
+        }
+    }
+
+    #[test]
+    fn a_damaged_rate_table_stays_in_extended_with_one_warning() {
+        let good = payload(1, &[(50.0, 0.0, 0.0, 0)]);
+        for count in [0, 3] {
+            let damaged = payload(count, &[(80.0, 0.0, 0.0, 0)]);
+            let (resource, diagnostics) = with_tables(&damaged, &good);
+            let ids: Vec<_> = resource.rate_tables.iter().map(|table| table.id).collect();
+            assert_eq!(ids, [CostRateTableId::B]);
+            let (a, b) = (table_key(0x0C40_003D), table_key(0x0C40_003E));
+            assert_eq!(resource.extended.get(&a), Some(&Value::Binary(damaged)));
+            assert_eq!(resource.extended.get(&b), None);
+            let reported: Vec<_> = diagnostics
+                .iter()
+                .filter(|item| item.field.as_ref() == Some(&a))
+                .map(|item| (item.severity, item.code, item.occurrences))
+                .collect();
+            let expected = (Severity::Warning, DiagnosticCode::CountMismatch, 1);
+            assert_eq!(reported, [expected]);
+        }
+    }
+
+    #[test]
+    fn row_rates_are_checked_like_the_standard_rate() {
+        // The helper stores every overtime rate as flat, which a work resource
+        // has no use for.
+        let a = payload(1, &[(f64::NAN, 0.0, 0.0, 0)]);
+        let b = payload(1, &[(50.0, 0.0, 0.0, 0)]);
+        let (resource, diagnostics) = with_tables(&a, &b);
+        // Only the damaged price is dropped, not its row or table.
+        let row = resource.rate_tables[0].rates[0];
+        assert_eq!(row.standard_rate, None);
+        assert_eq!(row.overtime_rate.unwrap().raw, 0.0);
+        assert_eq!(row.cost_per_use.unwrap().raw, 0.0);
+        let messages = |id| {
+            diagnostics
+                .iter()
+                .filter(|item| item.field == Some(table_key(id)))
+                .map(|item| item.message.as_str())
+                .collect::<Vec<_>>()
+        };
+        let flat = "work resource stores a flat rate unit";
+        assert_eq!(messages(0x0C40_003D), [flat, NON_FINITE]);
+        assert_eq!(messages(0x0C40_003E), [flat]);
     }
 }

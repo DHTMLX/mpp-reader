@@ -1,4 +1,9 @@
-//! Fixture 09, the calendar matrix
+//! Fixture 09, the calendar matrix: a Project 16.0
+//! save of the generated MSPDI file. Expected values are mpp-reader's decode
+//! reviewed against the generator's intent; no
+//! Project-derived oracle exists yet. Recurrence `to` / `occurrences` values
+//! are what the MPXJ-written import supplied and Project kept, except "Day 10
+//! From 20th", which was re-confirmed in Project.
 
 use mpp_reader::{
     read, Calendar, CalendarDay, CalendarId, Decoded, DiagnosticCode, EntityRef, Recurrence,

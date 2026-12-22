@@ -16,6 +16,7 @@ const FIXTURES: &[&str] = &[
     "08_external_dependency_source.mpp",
     "09_calendar_matrix.mpp",
     "10_assignments.mpp",
+    "13_costs.mpp",
 ];
 
 #[test]

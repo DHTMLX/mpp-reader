@@ -70,7 +70,12 @@ fn inspect(args: Inspect) -> ExitCode {
         }
     };
     if args.summary {
-        println!("format: mpp14");
+        let format = match decoded.source.format {
+            mpp_reader::FormatId::Mpp14 => "mpp14",
+            mpp_reader::FormatId::Mspdi => "mspdi",
+            _ => "unknown",
+        };
+        println!("format: {format}");
         if let Some(producer) = &decoded.source.producer {
             println!("producer: {}", producer.application);
         }

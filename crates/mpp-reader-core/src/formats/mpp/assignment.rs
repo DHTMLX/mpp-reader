@@ -1,4 +1,4 @@
-//! Assignments
+//! Assignments (§11).
 //!
 //! Assignments reuse the field-map machinery of tasks and resources. What is
 //! specific to them is the ordered set of row rules: stale metadata rows past
@@ -16,12 +16,12 @@ use super::fieldmap::{FieldMap, Storage};
 use super::fields::{FieldReader, RowBytes, VariableBytes};
 use super::generated::VARIABLE_SUBSTITUTIONS;
 use super::props::Props;
-use super::scalars;
+use super::scalars::{self, RateScale};
 use super::table::{fixed_record, FixedMeta, VarMeta};
 use crate::diagnostic::Diagnostics;
 use crate::domain::{
-    Assignment, AssignmentId, BaseUnit, CustomKind, CustomSlot, FieldKey, Notes, Resource,
-    ResourceId, Task, TaskId,
+    Assignment, AssignmentId, BaseUnit, CostRateTableId, CustomKind, CustomSlot, FieldKey, Notes,
+    Resource, ResourceId, Task, TaskId,
 };
 use crate::{Diagnostic, DiagnosticCode, EntityRef, ReadOptions, Severity};
 use std::collections::HashSet;
@@ -55,6 +55,8 @@ const BASE_FIELDS: &[&str] = &[
     "LEVELING_DELAY",
     "LEVELING_DELAY_UNITS",
     "DELAY",
+    "COST_RATE_TABLE",
+    "VARIABLE_RATE_UNITS",
     "NOTES",
 ];
 
@@ -62,7 +64,7 @@ const BASE_FIELDS: &[&str] = &[
 /// resources (§17): every assignment is validated against both sets.
 ///
 /// The table is optional and decoded last, so damage to it never fails the
-/// read (`Malformed` reserved for damage that keeps the entity tables
+/// read (`Malformed` is reserved for damage that keeps the entity tables
 /// out of reach): an unreadable primary stream yields no assignments and an
 /// `Error`, an unreadable secondary stream only loses the GUIDs.
 pub(crate) fn read_assignments(
@@ -166,7 +168,7 @@ pub(crate) fn read_assignments(
                 );
             })
             .ok()?;
-        // 53 is the only width the corpus shows (Decision 16). Another width
+        // 53 is the only width the corpus shows. Another width
         // would shift every row's offset, pairing each assignment with a
         // foreign record, so no pairing beats a wrong one.
         let fits = (bytes.len() - 16) % SECONDARY_META_ROW_WIDTH == 0
@@ -223,7 +225,7 @@ pub(crate) fn read_assignments(
             // Rule 2: no variable data, no live assignment.
             continue;
         } else if resource == NULL_RESOURCE {
-            // Rule 3: a task without resources (Decision 8).
+            // Rule 3: a task without resources.
             continue;
         } else if !seen_ids.insert(id) {
             // Rule 4: a stale row repeating an earlier unique ID.
@@ -269,6 +271,7 @@ pub(crate) fn read_assignments(
             id,
         );
         reader.report_invalid_fields(diagnostics);
+        reader.report_non_finite(diagnostics);
         assignments.push(decode_assignment(
             Assignment::new(id, TaskId(task), ResourceId(resource)),
             &reader,
@@ -300,49 +303,40 @@ fn decode_assignment(
     assignment.remaining_cost = reader.cost("REMAINING_COST");
     assignment.leveling_delay = reader.duration("LEVELING_DELAY");
     assignment.delay = reader.duration("DELAY");
+    assignment.rate_table = reader
+        .short("COST_RATE_TABLE")
+        .map(|raw| scalars::rate_table_id(i64::from(raw)));
+    if matches!(assignment.rate_table, Some(CostRateTableId::Unknown(_))) {
+        unknown_value(
+            reader,
+            id,
+            "COST_RATE_TABLE",
+            "unknown cost rate table retained as a raw code",
+            diagnostics,
+        );
+    }
+    let rate_scale = reader
+        .short("VARIABLE_RATE_UNITS")
+        .map(|raw| scalars::rate_scale(i64::from(raw)));
+    assignment.rate_scale = match rate_scale {
+        Some(RateScale::Per(unit)) => Some(unit),
+        _ => None,
+    };
+    let unknown_scale = rate_scale == Some(RateScale::Unknown);
+    if unknown_scale {
+        unknown_value(
+            reader,
+            id,
+            "VARIABLE_RATE_UNITS",
+            "unknown rate scale; the scale is left absent",
+            diagnostics,
+        );
+    }
     assignment.notes = reader.bytes("NOTES").map(|raw| Notes {
         raw: raw.to_vec(),
         text: None,
     });
 
-    for (name, finite) in [
-        (
-            "ASSIGNMENT_UNITS",
-            assignment.units.map(|value| value.is_finite()),
-        ),
-        ("WORK", assignment.work.map(|value| value.is_finite())),
-        (
-            "ACTUAL_WORK",
-            assignment.actual_work.map(|value| value.is_finite()),
-        ),
-        (
-            "REMAINING_WORK",
-            assignment.remaining_work.map(|value| value.is_finite()),
-        ),
-        (
-            "OVERTIME_WORK",
-            assignment.overtime_work.map(|value| value.is_finite()),
-        ),
-        ("COST", assignment.cost.map(|value| value.is_finite())),
-        (
-            "ACTUAL_COST",
-            assignment.actual_cost.map(|value| value.is_finite()),
-        ),
-        (
-            "REMAINING_COST",
-            assignment.remaining_cost.map(|value| value.is_finite()),
-        ),
-    ] {
-        if finite == Some(false) {
-            unknown_value(
-                reader,
-                id,
-                name,
-                "non-finite numeric value retained by raw bit pattern",
-                diagnostics,
-            );
-        }
-    }
     for (name, duration) in [
         ("LEVELING_DELAY", assignment.leveling_delay),
         ("DELAY", assignment.delay),
@@ -359,7 +353,9 @@ fn decode_assignment(
     }
 
     for field in reader.fields() {
-        if BASE_FIELDS.contains(&field.name.as_str()) {
+        // A scale with no meaning has no typed value; its code stays here.
+        let kept = unknown_scale && field.name == "VARIABLE_RATE_UNITS";
+        if BASE_FIELDS.contains(&field.name.as_str()) && !kept {
             continue;
         }
         let key = field.key();
@@ -424,8 +420,8 @@ fn skipped(
 }
 
 /// A variable payload no descriptor addresses has no key to land under in
-/// `extended`; it is reported instead of vanishing. A variable-key substitution is a
-/// runtime substitution the field map does not apply yet.
+/// `extended`; it is reported instead of vanishing. A key from
+/// `VARIABLE_SUBSTITUTIONS` is one the field map does not apply yet.
 fn report_unaddressed_keys(
     var_meta: &VarMeta,
     id: i32,

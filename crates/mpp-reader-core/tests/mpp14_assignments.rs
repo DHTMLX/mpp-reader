@@ -1,4 +1,6 @@
-//! Fixture coverage for assignments
+//! Fixture coverage for assignments: fixture 10 against Project's own XML
+//! (`fixtures/mpp14/10_assignments.xml`) and the values entered in Project, and
+//! corpus-wide consistency.
 
 use mpp_reader::{
     read, AssignmentId, BaseUnit, Decoded, FieldKey, FormatId, ResourceId, ResourceKind,

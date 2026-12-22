@@ -1,3 +1,4 @@
+use super::super::test_support::Memory;
 use super::*;
 use std::collections::HashMap;
 
@@ -8,14 +9,6 @@ mod values;
 const MAGIC: u32 = 0xFADF_ADBA;
 /// The fallback VarMeta key of assignment notes.
 const NOTES_KEY: u16 = 71;
-
-struct Memory(HashMap<String, Vec<u8>>);
-
-impl Container for Memory {
-    fn stream(&mut self, path: &str) -> Result<Option<Vec<u8>>, String> {
-        Ok(self.0.get(path).cloned())
-    }
-}
 
 #[derive(Clone, Copy)]
 struct Row {

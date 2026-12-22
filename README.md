@@ -1,13 +1,13 @@
 # mpp-reader
 
-Read Microsoft Project `.mpp` files in Rust.
+Read Microsoft Project `.mpp` and MS Project XML files in Rust.
 
 You pass in the file bytes and get back plain, typed structs: tasks, resources, assignments, dependencies, calendars and custom fields.
 
 - Pure Rust, no platform dependencies, no I/O
 - Builds for native targets and `wasm32-unknown-unknown`
 - Every public type implements `serde::Serialize`
-- Supports the MPP14 format family: Project 2010 and later
+- Supports the MPP14 format family (Project 2010 and later) and MS Project XML (MSPDI, Project's "Save As XML"), both through the same functions and into the same structs
 
 ## Install
 
@@ -46,15 +46,15 @@ The crate exports three functions.
 
 ### `detect(bytes)`
 
-Returns `Some(FormatId::Mpp14)` for a supported file and `None` for anything else.
+Returns `Some(FormatId::Mpp14)` for an `.mpp` file, `Some(FormatId::Mspdi)` for MS Project XML, and `None` for anything else.
 
 ```rust
-mpp_reader::detect(&bytes); // Some(FormatId::Mpp14) or None
+mpp_reader::detect(&bytes); // Some(FormatId::Mpp14), Some(FormatId::Mspdi) or None
 ```
 
 ### `read(bytes)`
 
-Decodes the whole file and returns `Result<Decoded, ReadError>`. `Decoded` holds `source`, `project` and `diagnostics`.
+Decodes the whole file and returns `Result<Decoded, ReadError>`. `Decoded` holds `source`, `project` and `diagnostics`. Input that starts with `<` is read as MS Project XML; anything else as an `.mpp` file. `source.format` says which.
 
 ### `read_with_options(bytes, &options)`
 
@@ -62,7 +62,7 @@ The same as `read`, with `ReadOptions`. `read` uses `ReadOptions::default()`.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `preserve_unknown_fields` | `true` | Keep fields that have no stable name under their native key (`"mpp14:0x0B4000A4"`), with diagnostics that describe them. Set `false` for a shorter result. |
+| `preserve_unknown_fields` | `true` | Keep fields that have no stable name under their native key (`"mpp14:0x0B4000A4"`, or for XML the element name, `"mspdi:FreeSlack"`), with diagnostics that describe them. Set `false` for a shorter result. |
 | `include_custom_flags` | `true` | Include the `flag1` … `flag20` custom fields. |
 
 ```rust
@@ -87,10 +87,10 @@ let decoded = read_with_options(&bytes, &options)?;
 
 | Variant | `code()` | Meaning |
 | --- | --- | --- |
-| `NotAContainer` | `not_a_container` | not a Compound File Binary container |
-| `UnsupportedFormat { identity }` | `unsupported_format` | a container, but not a supported project format |
+| `NotAContainer` | `not_a_container` | neither a Compound File Binary container nor an XML document |
+| `UnsupportedFormat { identity }` | `unsupported_format` | a container or XML document, but not a supported project format |
 | `PasswordProtected` | `password_protected` | the project is password protected |
-| `Malformed { stream, offset, message }` | `malformed` | the damage keeps the entity tables out of reach |
+| `Malformed { stream, offset, message }` | `malformed` | the damage keeps the entity tables out of reach (for XML: a syntax error, with its line and column) |
 
 ```rust
 use mpp_reader::{read, ReadError};
@@ -111,7 +111,7 @@ Each `Diagnostic` has a `severity` (`Info`, `Warning`, `Error`), a `code`, the s
 
 ## The result
 
-`read` returns a `Decoded` value.
+`read` returns a `Decoded` value. The [API documentation](https://docs.rs/mpp-reader) lists every type and field.
 
 Tasks come in display order. Entities refer to each other by typed ids: `task.parent`, `assignment.task`, `assignment.resource`, `relation.from`, `task.calendar` and so on. `ProjectFile` resolves them:
 
@@ -132,9 +132,10 @@ let resource = project.resource(assignment.resource);
 - Every base property is an `Option`
 - Enums that map a stored code are `#[non_exhaustive]` and have an `Unknown(raw)` variant for codes the reader doesn't recognize.
 - Dates are civil `DateTime` values with no timezone. Times of day are `TimeOfDay`. Converting to an absolute instant is up to you.
-- Scaled values keep the stored number in `raw` and derive the rest: `duration.as_minutes()`, `work.as_hours()`, `cost.as_major_units()`, `units.as_percent()`. Converting a duration to days or weeks depends on the project's settings, so it takes them explicitly: `duration.in_unit(unit, &project.time_conversion())`.
-- `extended` holds every decoded field that has no named property. Keys are custom field slots (`text3`, `flag12`) or native identifiers, and each value is a `Value` (`Text`, `Date`, `Cost`, `Flag` and so on).
-- Raw bytes are `Vec<u8>`: `notes.raw`, and `Value::Binary`.
+- Scaled values keep the stored number in `raw` and derive the rest: `duration.as_minutes()`, `work.as_hours()`, `cost.as_major_units()`, `units.as_percent()`. A rate's `raw` is per hour whatever `unit` Project displays it in, or per unit of material when `unit` is `flat` (`RateUnit::Flat`). Converting a duration to days or weeks depends on the project's settings, so it takes them explicitly: `duration.in_unit(unit, &project.time_conversion())`.
+- `extended` holds every decoded field that has no named property. Keys are custom field slots (`text3`, `flag12`) or native identifiers (`mpp14:0x0B4000A4`, and for XML `mspdi:FreeSlack`), and each value is a `Value` (`Text`, `Date`, `Cost`, `Flag` and so on).
+- Raw bytes are `Vec<u8>`: `notes.raw`, and `Value::Binary`. Notes from `.mpp` files are rich text with no `text`; notes from XML have `text`.
+- XML files do not store whether a summary is collapsed, so `task.open` is never set for them.
 
 ### JSON
 
@@ -153,6 +154,7 @@ The workspace also builds an `mpp-reader` binary that prints a file as JSON:
 ```sh
 cargo run -p mpp-reader-cli -- inspect plan.mpp --pretty
 cargo run -p mpp-reader-cli -- inspect plan.mpp --summary
+cargo run -p mpp-reader-cli -- inspect plan.xml --summary
 cargo run -p mpp-reader-cli -- inspect plan.mpp --known-fields-only --no-custom-flags
 ```
 
@@ -172,10 +174,11 @@ crates/
     src/domain.rs     the decoded structure
     src/formats/mpp/  the MPP14 reader
       generated/      generated field and type tables
+    src/formats/mspdi/  the MS Project XML reader
     tests/            fixture tests
   mpp-reader-cli/     the mpp-reader command
   mpp-reader-wasm/    browser WebAssembly bindings
-fixtures/mpp14/       sample .mpp files
+fixtures/mpp14/       sample .mpp files and Project's Save As XML of them
 ```
 
 ## Related projects

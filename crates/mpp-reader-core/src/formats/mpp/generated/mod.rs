@@ -4,7 +4,7 @@ pub(crate) struct PropertyKey {
     pub(crate) key: u32,
 }
 /// A variable-key substitution. Runtime field maps have no
-/// substitution hook yet, and the fallback maps keep their
+/// substitution hook yet (§5.6), and the fallback maps keep their
 /// own keys; the table only names an unaddressed variable key in a diagnostic.
 #[derive(Clone, Copy)]
 pub(crate) struct VariableSubstitution {

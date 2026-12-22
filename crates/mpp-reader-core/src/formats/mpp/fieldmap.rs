@@ -14,6 +14,9 @@ pub(crate) struct FieldMap {
     pub(crate) malformed: Vec<(usize, u32)>,
     pub(crate) unknown: Vec<u32>,
     pub(crate) opaque_metadata: Vec<(u16, usize)>,
+    /// Position of each descriptor in the stored map, by field ID. A field's
+    /// metadata bit is at its position (§8.3). Empty for the fallback map.
+    positions: HashMap<u32, usize>,
     names: HashMap<String, usize>,
 }
 
@@ -56,9 +59,11 @@ impl FieldMap {
         let mut malformed = Vec::new();
         let mut unknown = Vec::new();
         let mut opaque_metadata = Vec::<(u16, usize)>::new();
-        for (index, descriptor) in bytes.chunks_exact(28).enumerate() {
+        let mut positions = HashMap::new();
+        for (index, descriptor) in bytes.as_chunks::<28>().0.iter().enumerate() {
             let offset = u16::from_le_bytes(descriptor[4..6].try_into().unwrap());
             let id = u32::from_le_bytes(descriptor[12..16].try_into().unwrap());
+            positions.entry(id).or_insert(index);
             if fieldid::class(id) != entity.class() {
                 continue;
             }
@@ -116,11 +121,19 @@ impl FieldMap {
                 },
             });
         }
-        if fields.is_empty() {
+        let mut map = if fields.is_empty() {
             Self::fallback(entity, malformed, opaque_metadata)
         } else {
             Self::new(fields, false, malformed, unknown, opaque_metadata)
-        }
+        };
+        map.positions = positions;
+        map
+    }
+
+    /// The position of field `id` among the stored descriptors, which is the
+    /// index of its bit in a metadata row's bitmap.
+    pub(crate) fn position(&self, id: u32) -> Option<usize> {
+        self.positions.get(&id).copied()
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<&Field> {
@@ -236,6 +249,7 @@ impl FieldMap {
             malformed,
             unknown,
             opaque_metadata,
+            positions: HashMap::new(),
             names,
         }
     }
@@ -299,7 +313,7 @@ pub(crate) fn width(data_type: &str) -> usize {
     }
 }
 
-fn shared_slot(name: &str) -> Option<CustomSlot> {
+pub(crate) fn shared_slot(name: &str) -> Option<CustomSlot> {
     for (prefix, kind) in [
         ("OUTLINE_CODE", CustomKind::OutlineCode),
         ("DURATION", CustomKind::Duration),

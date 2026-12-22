@@ -127,6 +127,16 @@ const EXPECTED: &[Expected] = &[
         first_start: "2027-01-04T08:00:00",
         first_finish: "2027-01-21T17:00:00",
     },
+    Expected {
+        file: "13_costs.mpp",
+        count: 23,
+        first: "13_costs",
+        last: "F3 Prorated",
+        children: 19,
+        children_of_two: 0,
+        first_start: "2027-01-04T08:00:00",
+        first_finish: "2027-01-08T17:00:00",
+    },
 ];
 
 #[test]
@@ -208,8 +218,6 @@ fn project_16_tasks_read_their_secondary_records() {
                 .stream
                 .as_deref()
                 .is_none_or(|stream| !stream.contains("TBkndTask"))
-                || diagnostic.code == DiagnosticCode::UnverifiedLayout
-                    && diagnostic.message.starts_with("task metadata layout")
         }));
     }
 

@@ -1,4 +1,4 @@
-//! Task relations
+//! Task relations (§10).
 //!
 //! Relations have no field map: `TBkndCons` stores fixed 20-byte records
 //! addressed by 10-byte metadata rows, and only the lag placement is
@@ -58,14 +58,6 @@ pub(crate) fn read_relations(
     }
 
     let version = producer.version.unwrap_or(14);
-    if version > 14 {
-        diagnostics.simple(
-            Severity::Warning,
-            DiagnosticCode::UnverifiedLayout,
-            Some(stream("FixedData")),
-            "relation lag placement for this producer version has no fixture coverage",
-        );
-    }
 
     let ancestry = Ancestry::new(tasks);
     let mut order: Vec<i32> = Vec::new();
@@ -154,10 +146,11 @@ pub(crate) fn read_relations(
 }
 
 /// Resolved task parentage, used to reject the structurally invalid links
-struct Ancestry(HashMap<i32, Option<i32>>);
+/// (§10).
+pub(crate) struct Ancestry(HashMap<i32, Option<i32>>);
 
 impl Ancestry {
-    fn new(tasks: &[Task]) -> Self {
+    pub(crate) fn new(tasks: &[Task]) -> Self {
         Self(
             tasks
                 .iter()
@@ -166,7 +159,7 @@ impl Ancestry {
         )
     }
 
-    fn rejection(&self, from: i32, to: i32) -> Option<&'static str> {
+    pub(crate) fn rejection(&self, from: i32, to: i32) -> Option<&'static str> {
         if from == 0 || to == 0 {
             return Some("relation refers to task unique ID zero");
         }
@@ -197,7 +190,7 @@ impl Ancestry {
     }
 }
 
-fn kind(raw: u16) -> RelationKind {
+pub(crate) fn kind(raw: u16) -> RelationKind {
     match raw {
         0 => RelationKind::FinishToFinish,
         1 => RelationKind::FinishToStart,

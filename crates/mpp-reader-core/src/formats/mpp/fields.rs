@@ -5,6 +5,9 @@
 //! the descriptor's data type. Nothing here is entity-specific beyond the
 //! `Entity` value it carries for diagnostics.
 
+#[cfg(test)]
+mod tests;
+
 use super::entity::Entity;
 use super::fieldmap::{Field, FieldMap, Storage};
 use super::scalars;
@@ -15,6 +18,9 @@ use crate::{Diagnostic, DiagnosticCode, Severity};
 
 /// Duration unit code 7, days, used when a duration field has no unit field.
 pub(crate) const DEFAULT_DURATION_UNIT: i16 = 7;
+
+/// The message for a NaN or infinity, which no property carries.
+pub(crate) const NON_FINITE: &str = "non-finite number dropped; the value is left absent";
 
 pub(crate) struct FieldReader<'a> {
     map: &'a FieldMap,
@@ -67,8 +73,24 @@ impl<'a> FieldReader<'a> {
         }
     }
 
+    /// Rebinds the reader to `owner`, the identity used for variable-data
+    /// lookups and diagnostics, once that identity has been decoded.
+    pub(crate) fn with_owner(mut self, owner: i32) -> Self {
+        self.owner = owner;
+        self
+    }
+
     pub(crate) fn primary_meta(&self) -> &'a [u8] {
         self.primary_meta
+    }
+
+    /// The primary-metadata bit of field `id`, at `fallback` when the file
+    /// stores no field map. The bitmap follows the row's eight-byte header.
+    pub(crate) fn meta_bit(&self, id: u32, fallback: usize) -> Option<bool> {
+        const BITMAP_AT: usize = 8;
+        let position = self.map.position(id).unwrap_or(fallback);
+        let byte = self.primary_meta.get(BITMAP_AT + position / 8)?;
+        Some(byte & (1 << (position % 8)) != 0)
     }
 
     pub(crate) fn secondary_meta(&self) -> Option<&'a [u8]> {
@@ -107,8 +129,7 @@ impl<'a> FieldReader<'a> {
         }
     }
 
-    /// Reports every mapped field this row cannot supply:
-    /// a field outside its record loses data and is not silently
+    /// Reports every mapped field this row cannot supply (§19): a field outside its record loses data and is not silently
     /// treated as absent.
     pub(crate) fn report_invalid_fields(&self, diagnostics: &mut Diagnostics) {
         let storage = self.entity.storage();
@@ -164,6 +185,29 @@ impl<'a> FieldReader<'a> {
         }
     }
 
+    /// Reports every mapped number that [`scalars::f64`] drops because it is not
+    /// finite. Runs for every decoded row, null placeholders included.
+    pub(crate) fn report_non_finite(&self, diagnostics: &mut Diagnostics) {
+        for field in &self.map.fields {
+            let numeric = matches!(
+                field.data_type.as_str(),
+                "NUMERIC" | "WORK" | "CURRENCY" | "UNITS" | "RATE"
+            );
+            if numeric && self.field_bytes(field).is_some_and(scalars::is_non_finite) {
+                diagnostics.push(Diagnostic {
+                    severity: Severity::Warning,
+                    code: DiagnosticCode::UnknownValue,
+                    stream: Some(self.entity.storage().into()),
+                    offset: None,
+                    entity: Some(self.entity.reference(self.owner)),
+                    field: Some(field.key()),
+                    occurrences: 1,
+                    message: NON_FINITE.into(),
+                });
+            }
+        }
+    }
+
     pub(crate) fn bytes(&self, name: &str) -> Option<&'a [u8]> {
         self.field_bytes(self.map.get(name)?)
     }
@@ -214,7 +258,7 @@ impl<'a> FieldReader<'a> {
         let raw = scalars::f64(self.field_bytes(field)?)?;
         Some(Rate {
             raw,
-            unit: scalars::general_unit(self.unit_code(field).unwrap_or(-1)),
+            unit: scalars::rate_unit(self.unit_code(field).unwrap_or(-1)),
         })
     }
 
@@ -249,7 +293,7 @@ impl<'a> FieldReader<'a> {
             "RATE" => scalars::f64(raw).map(|value| {
                 Value::Rate(Rate {
                     raw: value,
-                    unit: scalars::general_unit(self.unit_code(field).unwrap_or(-1)),
+                    unit: scalars::rate_unit(self.unit_code(field).unwrap_or(-1)),
                 })
             }),
             "DURATION" => {

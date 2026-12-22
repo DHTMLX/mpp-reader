@@ -1,6 +1,7 @@
 use super::*;
 use crate::Severity;
 
+mod default_week;
 mod work_weeks;
 
 fn day_record(default: u16, periods: &[(u16, u16)]) -> Vec<u8> {
@@ -144,7 +145,7 @@ fn inheritance_resolves_through_a_base_chain_and_survives_a_cycle() {
     base.week[1].working = true;
     let derived = calendar(2, Some(1), stored_week(&vec![1; WEEK_WIDTH]));
     let mut calendars = vec![base, derived];
-    resolve_inheritance(&mut calendars);
+    resolve_inheritance(&mut calendars, &builtin_week());
     assert_eq!(calendars[1].week[1].periods.len(), 1);
     assert_eq!(calendars[1].week[1].periods[0].duration.as_minutes(), 300.0);
     assert!(calendars[1].week[1].inherited);
@@ -153,14 +154,81 @@ fn inheritance_resolves_through_a_base_chain_and_survives_a_cycle() {
         calendar(1, Some(2), stored_week(&vec![1; WEEK_WIDTH])),
         calendar(2, Some(1), stored_week(&vec![1; WEEK_WIDTH])),
     ];
-    resolve_inheritance(&mut cycle);
+    resolve_inheritance(&mut cycle, &builtin_week());
     assert_eq!(cycle[0].week.len(), 7);
+}
+
+/// An all-inherited week with `day` defined as one period of `minutes`.
+fn week_defining(day: usize, minutes: i64) -> Vec<CalendarDay> {
+    let mut week = stored_week(&vec![1; WEEK_WIDTH]);
+    week[day] = CalendarDay {
+        weekday: week[day].weekday,
+        inherited: false,
+        working: true,
+        periods: vec![WorkPeriod {
+            from: TimeOfDay::new(9, 0, 0),
+            duration: Duration {
+                raw: minutes * 10,
+                unit: Unit {
+                    base: BaseUnit::Minutes,
+                    elapsed: false,
+                },
+                estimated: false,
+            },
+        }],
+    };
+    week
+}
+
+#[test]
+fn inheritance_in_a_cycle_takes_the_first_defined_day_around_it() {
+    // 1 → 2 → 3 → 1, and 4 → 2 outside the cycle. Monday is defined only by
+    // 3, Tuesday only by 1; Wednesday by none, so it is the root day.
+    let mut calendars = vec![
+        calendar(1, Some(2), week_defining(2, 120)),
+        calendar(2, Some(3), stored_week(&vec![1; WEEK_WIDTH])),
+        calendar(3, Some(1), week_defining(1, 60)),
+        calendar(4, Some(2), stored_week(&vec![1; WEEK_WIDTH])),
+    ];
+    resolve_inheritance(&mut calendars, &builtin_week());
+    let minutes = |calendar: &Calendar, day: usize| {
+        calendar.week[day]
+            .periods
+            .iter()
+            .map(|period| period.duration.as_minutes())
+            .sum::<f64>()
+    };
+    for calendar in &calendars {
+        assert_eq!(minutes(calendar, 1), 60.0, "Monday of {:?}", calendar.id);
+        assert_eq!(minutes(calendar, 2), 120.0, "Tuesday of {:?}", calendar.id);
+        assert_eq!(
+            minutes(calendar, 3),
+            480.0,
+            "Wednesday of {:?}",
+            calendar.id
+        );
+        assert!(!calendar.week[0].working);
+    }
+}
+
+#[test]
+fn a_long_base_chain_resolves_without_recursion() {
+    // 1 → 2 → … → n; only the last calendar defines Monday. The recursive
+    // resolution overflowed the stack and was cubic in the chain length.
+    let length = 50_000;
+    let mut calendars: Vec<Calendar> = (1..length)
+        .map(|id| calendar(id, Some(id + 1), stored_week(&vec![1; WEEK_WIDTH])))
+        .collect();
+    calendars.push(calendar(length, None, week_defining(1, 60)));
+    resolve_inheritance(&mut calendars, &builtin_week());
+    assert_eq!(calendars[0].week[1].periods[0].duration.as_minutes(), 60.0);
+    assert_eq!(calendars[0].week[2].periods.len(), 2);
 }
 
 #[test]
 fn a_base_calendar_falls_back_to_the_built_in_week() {
     let mut calendars = vec![calendar(1, None, stored_week(&vec![1; WEEK_WIDTH]))];
-    resolve_inheritance(&mut calendars);
+    resolve_inheritance(&mut calendars, &builtin_week());
     let week = &calendars[0].week;
     assert!(!week[0].working && !week[6].working);
     assert!(week[1].working);

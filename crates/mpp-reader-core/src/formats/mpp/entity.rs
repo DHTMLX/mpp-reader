@@ -5,7 +5,9 @@ use crate::EntityRef;
 
 /// The entity tables this reader decodes through the generic field-map path.
 ///
-/// Calendars and relations are absent on purpose
+/// Calendars and relations are absent on purpose: they have fixed
+/// record layouts (§7, §10) with no field map, so they have no descriptor
+/// registry to select.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Entity {
     Task,
@@ -22,7 +24,7 @@ impl Entity {
         }
     }
 
-    /// Field-map property keys in the order code tries them.
+    /// Field-map property keys in the order they are tried (§5.6).
     pub(crate) fn field_map_keys(self) -> &'static [&'static str] {
         match self {
             Self::Task => &["TASK_FIELD_MAP", "TASK_FIELD_MAP2"],

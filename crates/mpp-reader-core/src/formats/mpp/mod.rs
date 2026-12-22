@@ -1,20 +1,23 @@
 mod assignment;
-mod calendar;
+pub(crate) mod calendar;
 mod compobj;
 mod container;
 #[cfg(feature = "document-metadata")]
 mod document;
-mod entity;
-mod fieldid;
-mod fieldmap;
+pub(crate) mod entity;
+pub(crate) mod fieldid;
+pub(crate) mod fieldmap;
 mod fields;
-mod generated;
+pub(crate) mod generated;
 mod props;
-mod relation;
+mod rate_table;
+pub(crate) mod relation;
 mod resource;
-mod scalars;
+pub(crate) mod scalars;
 mod table;
 mod task;
+#[cfg(test)]
+mod test_support;
 
 use crate::diagnostic::Diagnostics;
 use crate::{
@@ -32,10 +35,6 @@ pub fn detect(bytes: &[u8]) -> Option<FormatId> {
     let mut container = CfbContainer::open(bytes).ok()?;
     let identity = compobj::parse(&container.stream("\u{1}CompObj").ok()??)?;
     identity.format.map(|_| FormatId::Mpp14)
-}
-
-pub fn read(bytes: &[u8]) -> Result<Decoded, ReadError> {
-    read_with_options(bytes, &ReadOptions::default())
 }
 
 pub fn read_with_options(bytes: &[u8], options: &ReadOptions) -> Result<Decoded, ReadError> {
@@ -111,8 +110,13 @@ pub fn read_with_options(bytes: &[u8], options: &ReadOptions) -> Result<Decoded,
     // §17 assembly order: a resource resolves its calendar, a relation is
     // validated against the task set, and an assignment against both the
     // task and resource sets, so each depends on an earlier table.
-    project.calendars =
-        calendar::read_calendars(&mut container, &producer, xor_mask, &mut diagnostics)?;
+    project.calendars = calendar::read_calendars(
+        &mut container,
+        &project_props,
+        &producer,
+        xor_mask,
+        &mut diagnostics,
+    )?;
     props::resolve_project_calendar(
         &project_props,
         &project.calendars,

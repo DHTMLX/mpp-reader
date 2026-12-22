@@ -5,6 +5,7 @@ use wasm_bindgen::prelude::*;
 pub fn detect(bytes: &[u8]) -> Option<String> {
     mpp_reader::detect(bytes).map(|format| match format {
         mpp_reader::FormatId::Mpp14 => "mpp14".to_owned(),
+        mpp_reader::FormatId::Mspdi => "mspdi".to_owned(),
         _ => "unknown".to_owned(),
     })
 }
@@ -50,6 +51,14 @@ mod tests {
     fn rejects_non_container_during_detection() {
         assert_eq!(super::detect(b"not a project"), None);
     }
+
+    #[test]
+    fn names_each_detected_format() {
+        let mpp = include_bytes!("../../../fixtures/mpp14/01_manual_basic.mpp");
+        assert_eq!(super::detect(mpp).as_deref(), Some("mpp14"));
+        let xml = include_bytes!("../../../fixtures/mpp14/10_assignments.xml");
+        assert_eq!(super::detect(xml).as_deref(), Some("mspdi"));
+    }
 }
 
 #[cfg(all(test, target_arch = "wasm32"))]
@@ -74,5 +83,18 @@ mod wasm_tests {
         let work = Reflect::get(&task, &JsValue::from_str("work")).unwrap();
         assert!(work.is_object());
         assert!(!work.is_instance_of::<Map>());
+    }
+
+    #[wasm_bindgen_test]
+    fn reads_ms_project_xml() {
+        let bytes = include_bytes!("../../../fixtures/mpp14/10_assignments.xml");
+        assert_eq!(super::detect(bytes).as_deref(), Some("mspdi"));
+        let decoded = super::read(bytes).unwrap();
+        let source = Reflect::get(&decoded, &JsValue::from_str("source")).unwrap();
+        let format = Reflect::get(&source, &JsValue::from_str("format")).unwrap();
+        assert_eq!(format.as_string().as_deref(), Some("mspdi"));
+        let project = Reflect::get(&decoded, &JsValue::from_str("project")).unwrap();
+        let tasks = Reflect::get(&project, &JsValue::from_str("tasks")).unwrap();
+        assert_eq!(Array::from(&tasks).length(), 16);
     }
 }

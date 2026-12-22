@@ -31,7 +31,7 @@ fn native(name: &str) -> Option<FieldKey> {
 }
 
 #[test]
-fn every_non_finite_typed_number_is_retained_and_reported() {
+fn every_non_finite_typed_number_is_dropped_and_reported() {
     // A zero-filled record already reports its leveling-delay unit.
     let (_, diagnostics) = run(&mut container(&[row(1, 1, 1)], true));
     let baseline = unknown_values(&diagnostics);
@@ -40,12 +40,24 @@ fn every_non_finite_typed_number_is_retained_and_reported() {
         assert_eq!(reported.len(), baseline.len() + 1, "{name}");
         assert!(reported.contains(&native(name)), "{name}");
     };
-    for (name, offset) in NUMERIC {
+    for (index, (name, offset)) in NUMERIC.into_iter().enumerate() {
         let mut streams = container(&[row(1, 1, 1)], true);
         let primary = streams.0.get_mut(&path("FixedData")).unwrap();
         primary[offset..offset + 8].copy_from_slice(&f64::NAN.to_le_bytes());
         let (assignments, diagnostics) = run(&mut streams);
         assert_eq!(ids(&assignments), vec![1], "{name}");
+        let item = &assignments[0];
+        let present = [
+            item.units.is_some(),
+            item.work.is_some(),
+            item.actual_work.is_some(),
+            item.remaining_work.is_some(),
+            item.cost.is_some(),
+            item.actual_cost.is_some(),
+            item.remaining_cost.is_some(),
+        ];
+        // Only the damaged number is dropped.
+        assert_eq!(present, std::array::from_fn(|at| at != index), "{name}");
         check(name, &diagnostics);
     }
     let mut streams = container(&[row(1, 1, 1)], true);
@@ -56,7 +68,7 @@ fn every_non_finite_typed_number_is_retained_and_reported() {
         &f64::INFINITY.to_le_bytes(),
     );
     let (assignments, diagnostics) = run(&mut streams);
-    assert_eq!(assignments[0].overtime_work.unwrap().raw, f64::INFINITY);
+    assert_eq!(assignments[0].overtime_work, None);
     check("OVERTIME_WORK", &diagnostics);
 }
 
@@ -87,4 +99,47 @@ fn a_variable_payload_no_descriptor_addresses_is_reported() {
     assert!(diagnostics
         .iter()
         .all(|item| item.code != DiagnosticCode::OpaqueContent));
+}
+
+/// Decodes one assignment with a short stored at a fallback primary offset.
+fn with_short(offset: usize, code: i16) -> (Assignment, Vec<Diagnostic>) {
+    let mut streams = container(&[row(1, 1, 1)], true);
+    let primary = streams.0.get_mut(&path("FixedData")).unwrap();
+    primary[offset..offset + 2].copy_from_slice(&code.to_le_bytes());
+    let (mut assignments, diagnostics) = run(&mut streams);
+    (assignments.remove(0), diagnostics)
+}
+
+#[test]
+fn an_unknown_rate_table_is_retained_and_reported() {
+    let table = native("COST_RATE_TABLE");
+    let (assignment, diagnostics) = with_short(34, 4);
+    assert_eq!(assignment.rate_table, Some(CostRateTableId::E));
+    assert!(!unknown_values(&diagnostics).contains(&table));
+
+    let (assignment, diagnostics) = with_short(34, 5);
+    assert_eq!(assignment.rate_table, Some(CostRateTableId::Unknown(5)));
+    assert!(unknown_values(&diagnostics).contains(&table));
+    assert_eq!(assignment.extended.get(&table.unwrap()), None);
+}
+
+#[test]
+fn a_rate_scale_that_is_no_time_unit_stays_in_extended() {
+    let scale = native("VARIABLE_RATE_UNITS").unwrap();
+    for code in [0, 3] {
+        let (assignment, diagnostics) = with_short(44, code);
+        let unit = assignment.rate_scale.map(|unit| unit.base);
+        assert_eq!(unit, (code == 3).then_some(BaseUnit::Days));
+        assert_eq!(assignment.extended.get(&scale), None);
+        assert!(!unknown_values(&diagnostics).contains(&Some(scale.clone())));
+    }
+    for code in [-1, 6, 8] {
+        let (assignment, diagnostics) = with_short(44, code);
+        assert_eq!(assignment.rate_scale, None);
+        assert_eq!(
+            assignment.extended.get(&scale),
+            Some(&crate::Value::Integer(i64::from(code)))
+        );
+        assert!(unknown_values(&diagnostics).contains(&Some(scale.clone())));
+    }
 }

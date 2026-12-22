@@ -24,6 +24,10 @@ const REQUIRED_RECORD_DENOMINATOR: usize = 4;
 /// Secondary-metadata row widths with fixture coverage: 92 in the Project
 /// 2010 and 2013 fixtures, 93 in the Project 16.0 fixtures 09 and 10.
 const VERIFIED_SECONDARY_META_WIDTHS: &[usize] = &[92, 93];
+/// The boolean field whose metadata bit is set on a collapsed summary (§8.3),
+/// and its bit in a Project 2010 field map, used when a file stores no map.
+const COLLAPSED_FIELD: u32 = 0x0B40_00D3;
+const COLLAPSED_FALLBACK_BIT: usize = 33;
 
 pub(crate) fn read_tasks(
     container: &mut impl Container,
@@ -172,15 +176,6 @@ pub(crate) fn read_tasks(
         );
     }
 
-    if producer.version.is_some_and(|version| version > 14) {
-        diagnostics.simple(
-            Severity::Warning,
-            DiagnosticCode::UnverifiedLayout,
-            Some(stream("Fixed2Meta")),
-            "task metadata layout for this producer version has no fixture coverage",
-        );
-    }
-
     let primary_max = field_map.maximum(0).max(EXACT_NULL_RECORD_WIDTH);
     let secondary_max = field_map.maximum(1).max(MIN_SECONDARY_RECORD_WIDTH);
     let mut candidates: HashMap<i32, Candidate> = HashMap::new();
@@ -206,7 +201,6 @@ pub(crate) fn read_tasks(
             );
             continue;
         }
-        let id = scalars::i32(primary).unwrap();
         let deleted = row.first().is_some_and(|flags| flags & 0x02 != 0);
         let secondary_offset = secondary_meta
             .as_ref()
@@ -234,8 +228,14 @@ pub(crate) fn read_tasks(
                 meta: &var_meta,
                 data: &var_data,
             },
-            id,
+            0,
         );
+        // The owner is unknown until UNIQUE_ID is decoded; fall back to the
+        // record's leading i32 when the field map does not place it.
+        let id = reader
+            .integer("UNIQUE_ID")
+            .unwrap_or_else(|| scalars::i32(primary).unwrap());
+        let reader = reader.with_owner(id);
         let null = primary.len() == EXACT_NULL_RECORD_WIDTH || is_null_placeholder(&reader);
         if !null
             && primary.len() * REQUIRED_RECORD_DENOMINATOR < primary_max * REQUIRED_RECORD_NUMERATOR
@@ -263,6 +263,7 @@ pub(crate) fn read_tasks(
         if !null {
             reader.report_invalid_fields(diagnostics);
         }
+        reader.report_non_finite(diagnostics);
 
         let order = secondary
             .and_then(|record| record.get(16..24))
@@ -371,9 +372,8 @@ fn decode_task(
     task.wbs = reader.text("WBS");
     task.guid = reader.bytes("GUID").and_then(scalars::guid);
     task.open = reader
-        .primary_meta()
-        .get(12)
-        .is_some_and(|flags| flags & 0x02 == 0)
+        .meta_bit(COLLAPSED_FIELD, COLLAPSED_FALLBACK_BIT)
+        .is_some_and(|collapsed| !collapsed)
         .then_some(true);
 
     let version = producer.version.unwrap_or(14);
@@ -467,22 +467,17 @@ fn decode_task(
         date: reader.date("CONSTRAINT_DATE"),
     });
     task.work = reader.work("WORK");
-    if task.work.is_some_and(|value| !value.is_finite()) {
-        unknown_value(
-            &reader,
-            id,
-            "WORK",
-            "non-finite work retained by raw bit pattern",
-            diagnostics,
-        );
-    }
     task.cost = reader.cost("COST");
-    if task.cost.is_some_and(|value| !value.is_finite()) {
+    task.fixed_cost = reader.cost("FIXED_COST");
+    task.fixed_cost_accrual = reader
+        .short("FIXED_COST_ACCRUAL")
+        .map(|raw| scalars::accrual(i64::from(raw)));
+    if matches!(task.fixed_cost_accrual, Some(Accrual::Unknown(_))) {
         unknown_value(
             &reader,
             id,
-            "COST",
-            "non-finite cost retained by raw bit pattern",
+            "FIXED_COST_ACCRUAL",
+            "unknown cost accrual retained as a raw code",
             diagnostics,
         );
     }
@@ -565,6 +560,8 @@ fn decode_task(
         "DEADLINE",
         "WORK",
         "COST",
+        "FIXED_COST",
+        "FIXED_COST_ACCRUAL",
         "PERCENT_COMPLETE",
         "PERCENT_WORK_COMPLETE",
         "PRIORITY",
@@ -628,11 +625,6 @@ fn effort_driven(primary_meta: &[u8], version: u32) -> Option<bool> {
 }
 
 fn extended_unknown_value(field: &super::fieldmap::Field, value: &Value) -> Option<&'static str> {
-    if matches!(value, Value::Number(raw) if !raw.is_finite())
-        || matches!(value, Value::Work(Work { raw }) | Value::Cost(Cost { raw }) | Value::Units(Units { raw }) | Value::Rate(Rate { raw, .. }) if !raw.is_finite())
-    {
-        return Some("non-finite numeric value retained by raw bit pattern");
-    }
     if matches!(
         value,
         Value::Duration(Duration {
